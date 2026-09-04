@@ -36,6 +36,7 @@ import io.lettuce.core.pubsub.RedisPubSubAdapter;
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection;
 import io.lettuce.core.pubsub.api.async.RedisPubSubAsyncCommands;
 import io.lettuce.core.pubsub.api.sync.RedisPubSubCommands;
+import java.time.Duration;
 import java.util.Collection;
 import java.util.Objects;
 import java.util.UUID;
@@ -521,6 +522,21 @@ public final class LettuceProvider extends AbstractRedisProvider {
 
       depotCommands.hdel(this.name, field);
       return deserialize(data);
+    }
+
+    /**
+     * Sets a time to live on the given keys with a single HEXPIRE call.
+     *
+     * @param keys the keys to expire
+     * @param ttl how long the keys are kept
+     */
+    @Override
+    public void expire(@NotNull Collection<K> keys, @NotNull Duration ttl) {
+      if (keys.isEmpty()) {
+        return;
+      }
+
+      depotCommands.hexpire(this.name, ttl, keys.stream().map(this::parseKey).toArray(String[]::new));
     }
 
     /**
