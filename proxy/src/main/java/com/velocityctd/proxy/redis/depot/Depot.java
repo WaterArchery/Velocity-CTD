@@ -17,6 +17,7 @@
 
 package com.velocityctd.proxy.redis.depot;
 
+import java.time.Duration;
 import java.util.Collection;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -64,6 +65,14 @@ public interface Depot<K, V extends DepotEntry<K, V>> {
    */
   @Nullable
   V remove(@NotNull K key);
+
+  /**
+   * Sets a time to live on the given keys. Keys that are not in the depot are ignored.
+   *
+   * @param keys the keys to expire
+   * @param ttl how long the keys are kept
+   */
+  void expire(@NotNull Collection<K> keys, @NotNull Duration ttl);
 
   /**
    * Returns a collection of all values in the depot.

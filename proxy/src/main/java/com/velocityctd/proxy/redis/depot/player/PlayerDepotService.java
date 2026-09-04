@@ -26,9 +26,14 @@ import com.velocitypowered.proxy.VelocityServer;
 import com.velocitypowered.proxy.connection.client.ConnectedPlayer;
 import com.velocitypowered.proxy.plugin.virtual.VelocityVirtualPlugin;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import net.kyori.adventure.text.Component;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.Unmodifiable;
@@ -39,10 +44,18 @@ import org.jetbrains.annotations.Unmodifiable;
  */
 public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerEntry> {
 
+  private static final Logger LOGGER = LogManager.getLogger(PlayerDepotService.class);
+
   /**
    * How long a cached getAll() result is reused.
    */
   private static final long SNAPSHOT_TTL_NANOS = Duration.ofSeconds(1L).toNanos();
+
+  /**
+   * How long an entry lives in Redis without being refreshed. Entries of a live proxy are
+   * refreshed every sync tick, so this only drops entries a crashed proxy left behind.
+   */
+  private static final Duration ENTRY_TTL = Duration.ofMinutes(5L);
 
   /**
    * The Redis manager used to coordinate multi-proxy player synchronization.
@@ -67,9 +80,20 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
   private final ScheduledTask syncPlayerEntriesTask;
 
   /**
+   * The unique IDs this proxy has written to the depot. Used to clean up our own entries
+   * without reading the whole hash back from Redis.
+   */
+  private final Set<UUID> ownedEntries = ConcurrentHashMap.newKeySet();
+
+  /**
    * The number of players currently recorded across all proxies.
    */
   private int totalPlayerCount = 0;
+
+  /**
+   * Whether Redis accepted HEXPIRE. Turned off on servers older than Redis 7.4.
+   */
+  private boolean fieldTtlSupported = true;
 
   /**
    * The last getAll() result, or null before the first read.
@@ -86,6 +110,13 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
 
     this.redis = redis;
     this.server = redis.getServer();
+
+    // Adopt entries left behind by an earlier run of this proxy, the sync task then drops them.
+    for (PlayerEntry playerEntry : this.depot.values()) {
+      if (playerEntry.getProxyId().equalsIgnoreCase(redis.getProxyId())) {
+        this.ownedEntries.add(playerEntry.getUniqueId());
+      }
+    }
 
     this.updateTotalPlayerCountTask = redis.getServer().getScheduler()
             .buildTask(VelocityVirtualPlugin.INSTANCE, this::updateTotalPlayerCount)
@@ -168,6 +199,7 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
       return;
     }
 
+    this.ownedEntries.remove(player.getUniqueId());
     this.depot.remove(player.getUniqueId());
   }
 
@@ -311,6 +343,7 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
     PlayerEntry playerEntry = new PlayerEntry(player, this.redis.getProxyId());
     playerEntry.setDepot(this.depot);
 
+    this.ownedEntries.add(player.getUniqueId());
     this.depot.upsert(playerEntry);
   }
 
@@ -335,29 +368,55 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
       return;
     }
 
+    // One HKEYS instead of one HEXISTS per online player.
+    Set<String> presentKeys = new HashSet<>(this.depot.keys());
+
     for (ConnectedPlayer player : this.server.getOnlinePlayers()) {
       if (!player.isFullyConnected()) {
         continue;
       }
 
-      if (this.depot.contains(player.getUniqueId())) {
+      if (presentKeys.contains(player.getUniqueId().toString())) {
         continue;
       }
 
       this.upsertPlayerEntry(player);
     }
 
-    // Don't use the getAll() cache here, cleanup needs fresh data.
-    for (PlayerEntry playerEntry : this.depot.values()) {
-      if (!playerEntry.getProxyId().equalsIgnoreCase(this.redis.getProxyId())) {
+    // Only our own entries can go stale here, so there is no need to read the whole hash.
+    for (UUID uniqueId : this.ownedEntries) {
+      if (this.server.getPlayer(uniqueId).isPresent()) {
         continue;
       }
 
-      if (this.server.getPlayer(playerEntry.getUniqueId()).isPresent()) {
-        continue;
+      // Another proxy may have taken the entry over in the meantime, only drop it if it is still ours.
+      PlayerEntry playerEntry = this.depot.get(uniqueId);
+      if (playerEntry != null && playerEntry.getProxyId().equalsIgnoreCase(this.redis.getProxyId())) {
+        playerEntry.remove();
       }
 
-      playerEntry.remove();
+      // Only forget the entry once Redis confirmed the delete, so a failed tick retries it.
+      this.ownedEntries.remove(uniqueId);
+    }
+
+    this.refreshEntryTtl();
+  }
+
+  /**
+   * Refreshes the time to live on this proxy's entries, so entries left behind by a crashed
+   * proxy drop out on their own. Skipped when Redis is too old for HEXPIRE.
+   */
+  private void refreshEntryTtl() {
+    if (!this.fieldTtlSupported) {
+      return;
+    }
+
+    try {
+      this.depot.expire(this.ownedEntries, ENTRY_TTL);
+    } catch (RuntimeException e) {
+      this.fieldTtlSupported = false;
+      LOGGER.warn("Redis rejected HEXPIRE, player entries will not expire on their own. "
+              + "Redis 7.4 or newer is required for this.", e);
     }
   }
 
