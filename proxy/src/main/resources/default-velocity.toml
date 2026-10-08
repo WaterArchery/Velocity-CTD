@@ -479,6 +479,11 @@ use-ssl = false
 # Your server will not start if this is blank and Redis is on.
 proxy-id = ""
 
+# Prefix for every Redis key and channel (e.g. "velocity:v1:channel").
+# Give each separate Velocity network its own prefix to share one Redis.
+# All proxies of the same network must use the same prefix.
+prefix = "velocity"
+
 [queue]
 # Whether the queue system is enabled. This will fully unregister
 # all permissions, commands, and this feature as a whole.

@@ -259,6 +259,13 @@ public class CtdConfigMigrations {
             "redis.proxy-id",
             ""
         ),
+        migration(
+            "Prefix for every Redis key and channel (e.g. \"velocity:v1:channel\").\n"
+                + " Give each separate Velocity network its own prefix to share one Redis.\n"
+                + " All proxies of the same network must use the same prefix.",
+            "redis.prefix",
+            "velocity"
+        ),
 
         // [queue]
         migration(

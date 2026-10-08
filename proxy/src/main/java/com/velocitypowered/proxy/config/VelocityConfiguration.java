@@ -2615,6 +2615,9 @@ public final class VelocityConfiguration implements ProxyConfig {
     @Expose
     private @Nullable String proxyId;
 
+    @Expose
+    private String prefix = "velocity";
+
     private Redis(CommentedConfig config) {
       if (config == null) {
         return;
@@ -2643,6 +2646,9 @@ public final class VelocityConfiguration implements ProxyConfig {
       if (this.proxyId == null || this.proxyId.isEmpty()) {
         this.proxyId = null;
       }
+
+      String configuredPrefix = System.getProperty("velocity.redis-namespace", config.getOrElse("prefix", ""));
+      this.prefix = configuredPrefix.isBlank() ? this.prefix : configuredPrefix;
     }
 
     public boolean isEnabled() {
@@ -2704,6 +2710,10 @@ public final class VelocityConfiguration implements ProxyConfig {
       return proxyId;
     }
 
+    public String getPrefix() {
+      return prefix;
+    }
+
     @Override
     public String toString() {
       return MoreObjects.toStringHelper(this)
@@ -2713,6 +2723,7 @@ public final class VelocityConfiguration implements ProxyConfig {
           .add("username", username)
           .add("useSsl", useSsl)
           .add("proxyId", proxyId)
+          .add("prefix", prefix)
           .toString();
     }
   }
