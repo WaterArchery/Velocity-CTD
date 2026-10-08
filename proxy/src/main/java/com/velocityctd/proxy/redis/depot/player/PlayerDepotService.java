@@ -20,17 +20,21 @@ package com.velocityctd.proxy.redis.depot.player;
 import com.velocityctd.proxy.redis.VelocityRedis;
 import com.velocityctd.proxy.redis.data.VelocityKick;
 import com.velocityctd.proxy.redis.depot.AbstractDepotService;
-import com.velocitypowered.api.proxy.player.PlayerSettings;
 import com.velocitypowered.api.scheduler.ScheduledTask;
 import com.velocitypowered.proxy.VelocityServer;
 import com.velocitypowered.proxy.connection.client.ConnectedPlayer;
 import com.velocitypowered.proxy.plugin.virtual.VelocityVirtualPlugin;
 import java.time.Duration;
-import java.util.HashSet;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 import net.kyori.adventure.text.Component;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -101,6 +105,16 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
   private volatile @Nullable Snapshot snapshot;
 
   /**
+   * The number of players on each server across all proxies, as of the last player entry sync.
+   */
+  private volatile Map<String, Integer> serverPlayerCounts = Map.of();
+
+  /**
+   * Every player entry across all proxies, as of the last player entry sync.
+   */
+  private volatile List<PlayerEntry> syncedPlayerEntries = List.of();
+
+  /**
    * Constructs a new {@link PlayerDepotService}.
    *
    * @param redis the {@link VelocityRedis} instance
@@ -110,13 +124,6 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
 
     this.redis = redis;
     this.server = redis.getServer();
-
-    // Adopt entries left behind by an earlier run of this proxy, the sync task then drops them.
-    for (PlayerEntry playerEntry : this.depot.values()) {
-      if (playerEntry.getProxyId().equalsIgnoreCase(redis.getProxyId())) {
-        this.ownedEntries.add(playerEntry.getUniqueId());
-      }
-    }
 
     this.updateTotalPlayerCountTask = redis.getServer().getScheduler()
             .buildTask(VelocityVirtualPlugin.INSTANCE, this::updateTotalPlayerCount)
@@ -220,22 +227,6 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
   }
 
   /**
-   * Called when a {@link ConnectedPlayer} changes its {@link PlayerSettings}.
-   *
-   * @param player the player that got its settings changed
-   * @param settings the new settings
-   */
-  public void onPlayerSettingsChange(ConnectedPlayer player, PlayerSettings settings) {
-    PlayerEntry playerEntry = this.getPlayerEntry(player.getUniqueId());
-    if (playerEntry == null) {
-      return;
-    }
-
-    playerEntry.setClientListingAllowed(settings.isClientListingAllowed());
-    playerEntry.upsert();
-  }
-
-  /**
    * Get the total player count across all proxies, currently present in the depot.
    *
    * @return the total player count
@@ -257,6 +248,27 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
     }
 
     return current.entries();
+  }
+
+  /**
+   * Get the number of players on a specific server across all proxies, as of the last player
+   * entry sync. Unlike {@link #getPlayerEntriesInServer(String)}, this does not query Redis.
+   *
+   * @param serverName the name of the server, compared case-insensitively
+   * @return the number of players on the server
+   */
+  public int getPlayerCountInServer(@NotNull String serverName) {
+    return this.serverPlayerCounts.getOrDefault(serverName, 0);
+  }
+
+  /**
+   * Get every player entry across all proxies, as of the last player entry sync. Unlike
+   * {@link #getAll()}, this does not query Redis, so it is safe to call on a network thread.
+   *
+   * @return an unmodifiable list of the player entries read by the last sync; never null
+   */
+  public @NotNull @Unmodifiable List<PlayerEntry> getSyncedPlayerEntries() {
+    return this.syncedPlayerEntries;
   }
 
   /**
@@ -361,29 +373,42 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
   /**
    * Synchronizes the player entries within the depot. This method ensures that the depot's
    * player entries are kept up to date and consistent with the current state of players on
-   * the server.
+   * the server, and refreshes the per-server player counts from the same read.
    */
   private void syncPlayerEntries() {
     if (this.redis.isShutdown()) {
       return;
     }
 
-    // One HKEYS instead of one HEXISTS per online player.
-    Set<String> presentKeys = new HashSet<>(this.depot.keys());
+    Collection<PlayerEntry> playerEntries = this.depot.values();
+    this.serverPlayerCounts = countPlayersByServer(playerEntries);
+    this.syncedPlayerEntries = List.copyOf(playerEntries);
+    // Reuse this read for getAll() so callers don't pull the hash again.
+    this.snapshot = new Snapshot(System.nanoTime(), this.syncedPlayerEntries);
+
+    Map<UUID, PlayerEntry> storedPlayers = playerEntries.stream()
+        .collect(Collectors.toMap(PlayerEntry::getUniqueId, Function.identity()));
+
+    // Adopt entries left behind by an earlier run of this proxy, so the cleanup below drops them.
+    for (PlayerEntry playerEntry : playerEntries) {
+      if (playerEntry.getProxyId().equalsIgnoreCase(this.redis.getProxyId())) {
+        this.ownedEntries.add(playerEntry.getUniqueId());
+      }
+    }
 
     for (ConnectedPlayer player : this.server.getOnlinePlayers()) {
       if (!player.isFullyConnected()) {
         continue;
       }
 
-      if (presentKeys.contains(player.getUniqueId().toString())) {
+      if (!this.needsUpsert(player, storedPlayers.get(player.getUniqueId()))) {
         continue;
       }
 
       this.upsertPlayerEntry(player);
     }
 
-    // Only our own entries can go stale here, so there is no need to read the whole hash.
+    // Only our own entries can go stale here.
     for (UUID uniqueId : this.ownedEntries) {
       if (this.server.getPlayer(uniqueId).isPresent()) {
         continue;
@@ -427,4 +452,34 @@ public final class PlayerDepotService extends AbstractDepotService<UUID, PlayerE
    * @param entries the cached entries
    */
   private record Snapshot(long fetchedAt, @Unmodifiable List<PlayerEntry> entries) {}
+
+  /**
+   * Whether the entry for a connected player has to be written again: it is missing, or this
+   * proxy's entry no longer says whether the player may be listed in the server list ping. A
+   * settings packet does not write to Redis itself, since a client can send one after another and
+   * each write would block the network thread, so the change reaches Redis here instead.
+   *
+   * @param player the connected player
+   * @param stored the player's entry as read by this sync, or {@code null} if there is none
+   * @return {@code true} if the entry should be written again
+   */
+  private boolean needsUpsert(ConnectedPlayer player, @Nullable PlayerEntry stored) {
+    if (stored == null) {
+      return true;
+    }
+
+    return stored.getProxyId().equalsIgnoreCase(this.redis.getProxyId())
+        && stored.isClientListingAllowed() != player.getPlayerSettings().isClientListingAllowed();
+  }
+
+  private static Map<String, Integer> countPlayersByServer(Collection<PlayerEntry> playerEntries) {
+    Map<String, Integer> counts = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+    for (PlayerEntry playerEntry : playerEntries) {
+      if (playerEntry.getServerName() != null) {
+        counts.merge(playerEntry.getServerName(), 1, Integer::sum);
+      }
+    }
+
+    return Collections.unmodifiableMap(counts);
+  }
 }
