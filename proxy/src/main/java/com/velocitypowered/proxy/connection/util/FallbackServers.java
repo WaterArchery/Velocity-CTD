@@ -88,6 +88,7 @@ public record FallbackServers(
       default -> throw new IllegalStateException("Unknown dynamic fallback filter " + dynamicFallbackFilter + ".");
     }
 
+    retryList.sort(Comparator.comparing((String serverName) -> BackendHealth.isDown(server, serverName)));
     return new ArrayDeque<>(retryList);
   }
 
